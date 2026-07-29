@@ -63,6 +63,55 @@ struct ft_shared_s
 #endif
 };
 
+/*
+ * mmap-backed timestamp control page.
+ *
+ * This is intentionally separate from ft_shared_s. ft_shared_s is inherited by
+ * faketime-spawned process trees and synchronizes libfaketime bookkeeping. This
+ * structure is a stable, path-backed control page that unrelated processes can
+ * mmap by name to publish and consume timestamp changes without rereading a
+ * text file on every time call.
+ */
+#define FT_MMAP_TIMESTAMP_MAGIC UINT64_C(0x46544d4d41505453) /* "FTMMAPTS" */
+#define FT_MMAP_TIMESTAMP_VERSION 1
+#define FT_MMAP_TIMESTAMP_SPEC_BUFSIZE 256
+
+enum ft_mmap_timestamp_mode
+{
+  FT_MMAP_TIMESTAMP_MODE_EMPTY = 0,
+  FT_MMAP_TIMESTAMP_MODE_SPEC = 1,
+  FT_MMAP_TIMESTAMP_MODE_OFFSET = 2
+};
+
+struct ft_mmap_timestamp_s
+{
+  uint64_t magic;
+  uint32_t version;
+  uint32_t size;
+
+  /*
+   * Seqlock-style generation counter.
+   *
+   * Writers publish an odd sequence while mutating this structure and an even
+   * sequence when the payload is complete. Readers only accept matching even
+   * sequence values observed before and after copying the payload.
+   */
+  uint64_t sequence;
+
+  uint32_t mode;
+  uint32_t spec_len;
+
+  /* Used when mode == FT_MMAP_TIMESTAMP_MODE_OFFSET. */
+  int64_t offset_sec;
+  int64_t offset_nsec;
+
+  /*
+   * Used when mode == FT_MMAP_TIMESTAMP_MODE_SPEC. Writers may also populate
+   * it for debugging when publishing offset mode.
+   */
+  char spec[FT_MMAP_TIMESTAMP_SPEC_BUFSIZE];
+};
+
 /* These are all needed in order to properly build on OSX */
 #ifdef __APPLE__
 #include <mach/clock.h>

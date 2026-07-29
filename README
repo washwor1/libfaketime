@@ -215,15 +215,17 @@ specify the faked time:
 
 a) By setting the environment variable FAKETIME.
 b) By using the file given in the environment variable FAKETIME_TIMESTAMP_FILE
-c) By using the file .faketimerc in your home directory.
-d) By using the file /etc/faketimerc for a system-wide default.
-e) By using FAKETIME_UPDATE_TIMESTAMP_FILE and date -s "<time>" or alike.
+c) By using the mmap control page given in FAKETIME_TIMESTAMP_MMAP_FILE.
+d) By using the file .faketimerc in your home directory.
+e) By using the file /etc/faketimerc for a system-wide default.
+f) By using FAKETIME_UPDATE_TIMESTAMP_FILE and date -s "<time>" or alike.
 
-If you want to use b) c) or d), $HOME/.faketimerc or /etc/faketimerc consist of
+If you want to use b), d), or e), $HOME/.faketimerc or /etc/faketimerc consist of
 only one line of text with exactly the same content as the FAKETIME environment
 variable, which is described below. Note that /etc/faketimerc will only be used
 if there is no $HOME/.faketimerc and no FAKETIME_TIMESTAMP_FILE file exists.
-Also, the FAKETIME environment variable _always_ has priority over the files.
+Also, the FAKETIME environment variable _always_ has priority over files and
+the mmap control page.
 For FAKETIME_UPDATE_TIMESTAMP_FILE please see below.
 
 
@@ -463,6 +465,37 @@ Please note that FAKETIME_XRESET internally works by resetting libfaketime's
 internal time-keeping data structures, which may have side effects on reported
 file timestamps. Using FAKETIME_XRESET should be considered experimental at
 the moment.
+
+
+mmap-backed timestamp updates
+-----------------------------
+
+FAKETIME_TIMESTAMP_FILE remains supported as described above. For workloads
+where disabling the cache makes file reads too expensive, libfaketime also
+supports an mmap-backed timestamp control page:
+
+  FAKETIME_TIMESTAMP_MMAP_FILE=/dev/shm/my-faketime.page
+
+When this variable is set, libfaketime maps the named page once during
+initialization. After that, time reads do not reopen or reread a timestamp file.
+Each intercepted time call only checks an atomic sequence counter in the mapped
+page and applies new data when the counter changes.
+
+The page can be updated through exported helper functions:
+
+  int faketime_mmap_timestamp_write(const char *path, const char *timestamp_spec);
+  int faketime_mmap_timestamp_write_offset(const char *path, double offset_seconds);
+
+faketime_mmap_timestamp_write() accepts the same text syntax normally stored in
+FAKETIME_TIMESTAMP_FILE. faketime_mmap_timestamp_write_offset() is the fastest
+path for applications that only need relative offsets such as "+300s"; it stores
+a pre-parsed fixed-width offset so readers do not parse text on update.
+
+For compatibility, omitting FAKETIME_TIMESTAMP_MMAP_FILE keeps the old
+FAKETIME_TIMESTAMP_FILE behavior unchanged. If both are configured and FAKETIME
+itself is not set, the mmap page is used for live updates and
+FAKETIME_TIMESTAMP_FILE is only used as startup fallback if the mmap page has no
+published timestamp yet.
 
 
 Cleaning up shared memory

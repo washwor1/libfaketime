@@ -53,6 +53,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <netinet/in.h>
 #include <limits.h>
 #ifdef INTERCEPT_SYSCALL
@@ -369,6 +372,12 @@ static int    fake_current_timeval(struct timeval *tv);
 int           read_config_file();
 bool          str_array_contains(const char *haystack, const char *needle);
 void *ft_dlvsym(void *handle, const char *symbol, const char *version, const char *full_name, char *ignore_list, bool should_debug_dlsym);
+int           faketime_mmap_timestamp_write(const char *path, const char *timestamp_spec);
+int           faketime_mmap_timestamp_write_offset(const char *path, double offset_seconds);
+static void   ft_mmap_timestamp_init(void);
+static bool   ft_mmap_timestamp_refresh(void);
+static void   prepare_config_contents(char *contents);
+static int    ft_real_stat_path(const char *path, struct stat *sb);
 
 
 /** Semaphore protecting shared data */
@@ -377,6 +386,12 @@ static bool shared_sem_initialized = false;
 
 /** Data shared among faketime-spawned processes */
 static struct ft_shared_s *ft_shared = NULL;
+
+/** mmap-backed timestamp control page */
+static struct ft_mmap_timestamp_s *ft_mmap_timestamp = NULL;
+static int ft_mmap_timestamp_fd = -1;
+static uint64_t ft_mmap_timestamp_last_sequence = 0;
+static bool ft_mmap_timestamp_enabled = false;
 
 /** Storage format for timestamps written to file. Big endian. */
 struct saved_timestamp
@@ -777,6 +792,16 @@ static void ft_cleanup (void)
   if (ft_shared != NULL)
   {
     munmap(ft_shared, sizeof(struct ft_shared_s));
+  }
+  if (ft_mmap_timestamp != NULL)
+  {
+    munmap(ft_mmap_timestamp, sizeof(struct ft_mmap_timestamp_s));
+    ft_mmap_timestamp = NULL;
+  }
+  if (ft_mmap_timestamp_fd != -1)
+  {
+    close(ft_mmap_timestamp_fd);
+    ft_mmap_timestamp_fd = -1;
   }
   if (stss != NULL)
   {
@@ -2851,7 +2876,7 @@ static void parse_ft_string(const char *user_faked_time)
       }
       else
       {
-        DONT_FAKE_TIME(ret = stat(getenv("FAKETIME_FOLLOW_FILE"), &master_file_stats));
+        ret = ft_real_stat_path(getenv("FAKETIME_FOLLOW_FILE"), &master_file_stats);
         if (ret == -1)
         {
           fprintf(stderr, "libfaketime: Cannot get timestamp of file %s as requested by %% operator.\n", getenv("FAKETIME_FOLLOW_FILE"));
@@ -2930,6 +2955,480 @@ parse_modifiers:
 #ifdef DEBUG
   fprintf(stderr, "new FAKETIME: %s\n", user_faked_time_saved);
 #endif
+}
+
+/*
+ *      =======================================================================
+ *      mmap-backed timestamp file support                         === MMAPTS
+ *      =======================================================================
+ */
+
+static int ft_real_stat_path(const char *path, struct stat *sb)
+{
+  int ret;
+
+#if defined(__linux__) && defined(SYS_newfstatat)
+  DONT_FAKE_TIME(ret = (int)syscall(SYS_newfstatat, AT_FDCWD, path, sb, 0));
+#elif defined(__linux__) && defined(SYS_stat)
+  DONT_FAKE_TIME(ret = (int)syscall(SYS_stat, path, sb));
+#else
+  if (real_stat == NULL)
+  {
+    errno = ENOSYS;
+    return -1;
+  }
+  DONT_FAKE_TIME(ret = (*real_stat)(path, sb));
+#endif
+
+  return ret;
+}
+
+static int ft_mmap_timestamp_fstat(int fd, struct stat *sb)
+{
+  int ret;
+
+#if defined(__linux__) && defined(SYS_fstat)
+  DONT_FAKE_TIME(ret = (int)syscall(SYS_fstat, fd, sb));
+#else
+  DONT_FAKE_TIME(ret = fstat(fd, sb));
+#endif
+
+  return ret;
+}
+
+static int ft_mmap_timestamp_ftruncate(int fd, off_t length)
+{
+  int ret;
+
+#if defined(__linux__) && defined(SYS_ftruncate)
+  DONT_FAKE_TIME(ret = (int)syscall(SYS_ftruncate, fd, length));
+#else
+  DONT_FAKE_TIME(ret = ftruncate(fd, length));
+#endif
+
+  return ret;
+}
+
+static int ft_mmap_timestamp_map_path(const char *path, bool writable, bool create,
+                                      struct ft_mmap_timestamp_s **page_out,
+                                      int *fd_out)
+{
+  int flags;
+  int fd;
+  struct stat sb;
+  void *mapped;
+
+  if ((path == NULL) || (*path == '\0') || (page_out == NULL) || (fd_out == NULL))
+  {
+    errno = EINVAL;
+    return -1;
+  }
+
+  flags = writable ? O_RDWR : O_RDONLY;
+  if (create)
+  {
+    flags |= O_CREAT;
+  }
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+
+  fd = open(path, flags, S_IRUSR | S_IWUSR);
+  if (fd == -1)
+  {
+    return -1;
+  }
+
+  if (ft_mmap_timestamp_fstat(fd, &sb) == -1)
+  {
+    close(fd);
+    return -1;
+  }
+
+  if (sb.st_size < (off_t)sizeof(struct ft_mmap_timestamp_s))
+  {
+    if (!writable)
+    {
+      close(fd);
+      errno = EINVAL;
+      return -1;
+    }
+    if (ft_mmap_timestamp_ftruncate(fd, sizeof(struct ft_mmap_timestamp_s)) == -1)
+    {
+      close(fd);
+      return -1;
+    }
+  }
+
+  mapped = mmap(NULL, sizeof(struct ft_mmap_timestamp_s),
+                writable ? (PROT_READ | PROT_WRITE) : PROT_READ,
+                MAP_SHARED, fd, 0);
+  if (mapped == MAP_FAILED)
+  {
+    close(fd);
+    return -1;
+  }
+
+  *page_out = (struct ft_mmap_timestamp_s *)mapped;
+  *fd_out = fd;
+  return 0;
+}
+
+static void ft_mmap_timestamp_unmap(struct ft_mmap_timestamp_s *page, int fd)
+{
+  if (page != NULL)
+  {
+    munmap(page, sizeof(struct ft_mmap_timestamp_s));
+  }
+  if (fd != -1)
+  {
+    close(fd);
+  }
+}
+
+static uint64_t ft_mmap_timestamp_load_sequence(const struct ft_mmap_timestamp_s *page)
+{
+  return __atomic_load_n(&page->sequence, __ATOMIC_ACQUIRE);
+}
+
+static void ft_mmap_timestamp_store_sequence(struct ft_mmap_timestamp_s *page,
+                                             uint64_t sequence)
+{
+  __atomic_store_n(&page->sequence, sequence, __ATOMIC_RELEASE);
+}
+
+static uint64_t ft_mmap_timestamp_begin_write(struct ft_mmap_timestamp_s *page)
+{
+  uint64_t sequence = ft_mmap_timestamp_load_sequence(page);
+  uint64_t begin_sequence;
+
+  if ((sequence & 1U) != 0)
+  {
+    sequence++;
+  }
+  begin_sequence = sequence + 1U;
+  if ((begin_sequence & 1U) == 0)
+  {
+    begin_sequence++;
+  }
+  ft_mmap_timestamp_store_sequence(page, begin_sequence);
+  return begin_sequence;
+}
+
+static void ft_mmap_timestamp_finish_write(struct ft_mmap_timestamp_s *page,
+                                           uint64_t begin_sequence)
+{
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  ft_mmap_timestamp_store_sequence(page, begin_sequence + 1U);
+}
+
+static int ft_mmap_timestamp_normalize_offset(double offset_seconds,
+                                              int64_t *sec_out,
+                                              int64_t *nsec_out)
+{
+  double sec_floor;
+  int64_t sec;
+  int64_t nsec;
+
+  if ((sec_out == NULL) || (nsec_out == NULL) || !isfinite(offset_seconds))
+  {
+    errno = EINVAL;
+    return -1;
+  }
+
+  sec_floor = floor(offset_seconds);
+  sec = (int64_t)sec_floor;
+  nsec = (int64_t)((offset_seconds - sec_floor) * SEC_TO_nSEC);
+  if (nsec >= SEC_TO_nSEC)
+  {
+    sec++;
+    nsec -= SEC_TO_nSEC;
+  }
+  else if (nsec < 0)
+  {
+    sec--;
+    nsec += SEC_TO_nSEC;
+  }
+
+  *sec_out = sec;
+  *nsec_out = nsec;
+  return 0;
+}
+
+static void ft_mmap_timestamp_publish_empty(struct ft_mmap_timestamp_s *page)
+{
+  uint64_t begin_sequence = ft_mmap_timestamp_begin_write(page);
+
+  page->magic = FT_MMAP_TIMESTAMP_MAGIC;
+  page->version = FT_MMAP_TIMESTAMP_VERSION;
+  page->size = sizeof(struct ft_mmap_timestamp_s);
+  page->mode = FT_MMAP_TIMESTAMP_MODE_EMPTY;
+  page->spec_len = 0;
+  page->offset_sec = 0;
+  page->offset_nsec = 0;
+  memset(page->spec, 0, sizeof(page->spec));
+
+  ft_mmap_timestamp_finish_write(page, begin_sequence);
+}
+
+static bool ft_mmap_timestamp_header_is_valid(const struct ft_mmap_timestamp_s *record)
+{
+  return (record->magic == FT_MMAP_TIMESTAMP_MAGIC) &&
+         (record->version == FT_MMAP_TIMESTAMP_VERSION) &&
+         (record->size == sizeof(struct ft_mmap_timestamp_s));
+}
+
+static bool ft_mmap_timestamp_page_is_zeroed(const struct ft_mmap_timestamp_s *page)
+{
+  const unsigned char *bytes = (const unsigned char *)page;
+  size_t i;
+
+  for (i = 0; i < sizeof(struct ft_mmap_timestamp_s); i++)
+  {
+    if (bytes[i] != 0)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool ft_mmap_timestamp_copy_record(struct ft_mmap_timestamp_s *record,
+                                          uint64_t *sequence_out)
+{
+  int attempt;
+
+  if ((ft_mmap_timestamp == NULL) || (record == NULL) || (sequence_out == NULL))
+  {
+    return false;
+  }
+
+  for (attempt = 0; attempt < 8; attempt++)
+  {
+    uint64_t sequence_before = ft_mmap_timestamp_load_sequence(ft_mmap_timestamp);
+    uint64_t sequence_after;
+
+    if (sequence_before == ft_mmap_timestamp_last_sequence)
+    {
+      return false;
+    }
+    if ((sequence_before & 1U) != 0)
+    {
+      continue;
+    }
+
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    memcpy(record, ft_mmap_timestamp, sizeof(*record));
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    sequence_after = ft_mmap_timestamp_load_sequence(ft_mmap_timestamp);
+    if ((sequence_before == sequence_after) && ((sequence_after & 1U) == 0))
+    {
+      *sequence_out = sequence_after;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+static bool ft_mmap_timestamp_apply_record(const struct ft_mmap_timestamp_s *record)
+{
+  switch (record->mode)
+  {
+    case FT_MMAP_TIMESTAMP_MODE_EMPTY:
+      return false;
+
+    case FT_MMAP_TIMESTAMP_MODE_OFFSET:
+      if ((record->offset_nsec < 0) || (record->offset_nsec >= SEC_TO_nSEC))
+      {
+        return false;
+      }
+      if (ft_mode != FT_NOOP)
+      {
+        ft_mode = FT_START_AT;
+      }
+      user_offset.tv_sec = (time_t)record->offset_sec;
+      user_offset.tv_nsec = (long)record->offset_nsec;
+      timespecadd(&ftpl_starttime.real, &user_offset, &user_faked_time_timespec);
+      return true;
+
+    case FT_MMAP_TIMESTAMP_MODE_SPEC:
+    {
+      char spec[FT_MMAP_TIMESTAMP_SPEC_BUFSIZE];
+      size_t spec_len = record->spec_len;
+
+      if (spec_len >= sizeof(spec))
+      {
+        return false;
+      }
+      memcpy(spec, record->spec, spec_len);
+      spec[spec_len] = '\0';
+      prepare_config_contents(spec);
+      if (spec[0] == '\0')
+      {
+        return false;
+      }
+      parse_ft_string(spec);
+      return true;
+    }
+
+    default:
+      return false;
+  }
+}
+
+static void ft_mmap_timestamp_init(void)
+{
+  const char *path = getenv("FAKETIME_TIMESTAMP_MMAP_FILE");
+  bool writable_mapping = false;
+
+  if ((path == NULL) || (*path == '\0'))
+  {
+    return;
+  }
+
+  if (ft_mmap_timestamp_map_path(path, true, true,
+                                 &ft_mmap_timestamp,
+                                 &ft_mmap_timestamp_fd) == 0)
+  {
+    writable_mapping = true;
+  }
+  else if (ft_mmap_timestamp_map_path(path, false, false,
+                                      &ft_mmap_timestamp,
+                                      &ft_mmap_timestamp_fd) != 0)
+  {
+    ft_mmap_timestamp = NULL;
+    ft_mmap_timestamp_fd = -1;
+    return;
+  }
+
+  if (!ft_mmap_timestamp_header_is_valid(ft_mmap_timestamp))
+  {
+    if (writable_mapping && ft_mmap_timestamp_page_is_zeroed(ft_mmap_timestamp))
+    {
+      ft_mmap_timestamp_publish_empty(ft_mmap_timestamp);
+    }
+    else
+    {
+      ft_mmap_timestamp_unmap(ft_mmap_timestamp, ft_mmap_timestamp_fd);
+      ft_mmap_timestamp = NULL;
+      ft_mmap_timestamp_fd = -1;
+      return;
+    }
+  }
+
+  ft_mmap_timestamp_enabled = true;
+}
+
+static bool ft_mmap_timestamp_refresh(void)
+{
+  struct ft_mmap_timestamp_s record;
+  uint64_t sequence;
+  bool applied = false;
+
+  if (!ft_mmap_timestamp_enabled)
+  {
+    return false;
+  }
+
+  if (!ft_mmap_timestamp_copy_record(&record, &sequence))
+  {
+    return false;
+  }
+
+  if (ft_mmap_timestamp_header_is_valid(&record))
+  {
+    applied = ft_mmap_timestamp_apply_record(&record);
+  }
+  ft_mmap_timestamp_last_sequence = sequence;
+  return applied;
+}
+
+int faketime_mmap_timestamp_write(const char *path, const char *timestamp_spec)
+{
+  struct ft_mmap_timestamp_s *page = NULL;
+  int fd = -1;
+  size_t spec_len;
+  uint64_t begin_sequence;
+
+  if ((timestamp_spec == NULL) || (*timestamp_spec == '\0'))
+  {
+    errno = EINVAL;
+    return -1;
+  }
+
+  spec_len = strlen(timestamp_spec);
+  if (spec_len >= FT_MMAP_TIMESTAMP_SPEC_BUFSIZE)
+  {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+
+  if (ft_mmap_timestamp_map_path(path, true, true, &page, &fd) == -1)
+  {
+    return -1;
+  }
+
+  begin_sequence = ft_mmap_timestamp_begin_write(page);
+
+  page->magic = FT_MMAP_TIMESTAMP_MAGIC;
+  page->version = FT_MMAP_TIMESTAMP_VERSION;
+  page->size = sizeof(struct ft_mmap_timestamp_s);
+  page->mode = FT_MMAP_TIMESTAMP_MODE_SPEC;
+  page->spec_len = (uint32_t)spec_len;
+  page->offset_sec = 0;
+  page->offset_nsec = 0;
+  memset(page->spec, 0, sizeof(page->spec));
+  memcpy(page->spec, timestamp_spec, spec_len);
+
+  ft_mmap_timestamp_finish_write(page, begin_sequence);
+  ft_mmap_timestamp_unmap(page, fd);
+  return 0;
+}
+
+int faketime_mmap_timestamp_write_offset(const char *path, double offset_seconds)
+{
+  struct ft_mmap_timestamp_s *page = NULL;
+  int fd = -1;
+  int64_t offset_sec;
+  int64_t offset_nsec;
+  int spec_len;
+  uint64_t begin_sequence;
+
+  if (ft_mmap_timestamp_normalize_offset(offset_seconds, &offset_sec, &offset_nsec) == -1)
+  {
+    return -1;
+  }
+
+  if (ft_mmap_timestamp_map_path(path, true, true, &page, &fd) == -1)
+  {
+    return -1;
+  }
+
+  begin_sequence = ft_mmap_timestamp_begin_write(page);
+
+  page->magic = FT_MMAP_TIMESTAMP_MAGIC;
+  page->version = FT_MMAP_TIMESTAMP_VERSION;
+  page->size = sizeof(struct ft_mmap_timestamp_s);
+  page->mode = FT_MMAP_TIMESTAMP_MODE_OFFSET;
+  page->offset_sec = offset_sec;
+  page->offset_nsec = offset_nsec;
+  memset(page->spec, 0, sizeof(page->spec));
+  spec_len = snprintf(page->spec, sizeof(page->spec), "%+.9fs", offset_seconds);
+  if ((spec_len < 0) || ((size_t)spec_len >= sizeof(page->spec)))
+  {
+    page->spec_len = 0;
+    page->spec[0] = '\0';
+  }
+  else
+  {
+    page->spec_len = (uint32_t)spec_len;
+  }
+
+  ft_mmap_timestamp_finish_write(page, begin_sequence);
+  ft_mmap_timestamp_unmap(page, fd);
+  return 0;
 }
 
 
@@ -3374,7 +3873,11 @@ static void ftpl_really_init(void)
   }
   else
   {
-    read_config_file();
+    ft_mmap_timestamp_init();
+    if (!ft_mmap_timestamp_refresh())
+    {
+      read_config_file();
+    }
   }
 
   dont_fake = dont_fake_final;
@@ -3654,6 +4157,7 @@ int fake_clock_gettime(clockid_t clk_id, struct timespec *tp)
   }
 
   struct timespec current_ts;
+  int forced_cache_expiration = 0;
   DONT_FAKE_TIME((*real_clock_gettime)(CLOCK_REALTIME, &current_ts));
 
   if (last_data_fetch > 0)
@@ -3677,9 +4181,17 @@ int fake_clock_gettime(clockid_t clk_id, struct timespec *tp)
   {
     cache_expired = 1;
     force_cache_expiration = 0;
+    forced_cache_expiration = 1;
   }
 
-  if (cache_expired == 1)
+  if (ft_mmap_timestamp_enabled && (forced_cache_expiration == 0))
+  {
+    if (ft_mmap_timestamp_refresh())
+    {
+      get_fake_monotonic_setting(&fake_monotonic_clock);
+    }
+  }
+  else if (cache_expired == 1)
   {
     static char user_faked_time[BUFFERLEN]; /* changed to static for caching in v0.6 */
     /* initialize with default or env. variable */
@@ -4377,6 +4889,19 @@ int clock_settime(clockid_t clk_id, const struct timespec *tp) {
       fprintf(stderr, "libfaketime: In clock_settime(), failed to "
         "%s while updating FAKETIME_TIMESTAMP_FILE (`%s'): %s\n",
         error, getenv("FAKETIME_TIMESTAMP_FILE"), strerror(errno));
+    }
+  }
+
+  if (    (getenv("FAKETIME_TIMESTAMP_MMAP_FILE") != NULL)
+       && (*getenv("FAKETIME_TIMESTAMP_MMAP_FILE") != '\0')
+       && (getenv("FAKETIME_UPDATE_TIMESTAMP_FILE") != NULL)
+       && (strcmp(getenv("FAKETIME_UPDATE_TIMESTAMP_FILE"), "1") == 0))
+  {
+    if (faketime_mmap_timestamp_write_offset(getenv("FAKETIME_TIMESTAMP_MMAP_FILE"), offset) == -1)
+    {
+      fprintf(stderr, "libfaketime: In clock_settime(), failed to update "
+        "FAKETIME_TIMESTAMP_MMAP_FILE (`%s'): %s\n",
+        getenv("FAKETIME_TIMESTAMP_MMAP_FILE"), strerror(errno));
     }
   }
 

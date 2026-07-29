@@ -8,17 +8,17 @@
 
 static int failures = 0;
 
-static void check_offset(const char *field, size_t actual, size_t expected)
+static void check_offset(const char *name, const char *field, size_t actual, size_t expected)
 {
   if (actual != expected)
   {
-    fprintf(stderr, "FAIL: offsetof(ft_shared_s, %s) = %zu, expected %zu\n",
-            field, actual, expected);
+    fprintf(stderr, "FAIL: offsetof(%s, %s) = %zu, expected %zu\n",
+            name, field, actual, expected);
     failures++;
   }
   else
   {
-    printf("OK: offsetof(ft_shared_s, %s) = %zu\n", field, actual);
+    printf("OK: offsetof(%s, %s) = %zu\n", name, field, actual);
   }
 }
 
@@ -42,17 +42,29 @@ int main()
   check_size("ft_shared_time_s", sizeof(struct ft_shared_time_s), 16);
 
   /* Field offsets in ft_shared_s */
-  check_offset("ticks", offsetof(struct ft_shared_s, ticks), 0);
-  check_offset("file_idx", offsetof(struct ft_shared_s, file_idx), 8);
-  check_offset("start_time_real", offsetof(struct ft_shared_s, start_time_real), 16);
-  check_offset("start_time_mon", offsetof(struct ft_shared_s, start_time_mon), 32);
-  check_offset("start_time_mon_raw", offsetof(struct ft_shared_s, start_time_mon_raw), 48);
+  check_offset("ft_shared_s", "ticks", offsetof(struct ft_shared_s, ticks), 0);
+  check_offset("ft_shared_s", "file_idx", offsetof(struct ft_shared_s, file_idx), 8);
+  check_offset("ft_shared_s", "start_time_real", offsetof(struct ft_shared_s, start_time_real), 16);
+  check_offset("ft_shared_s", "start_time_mon", offsetof(struct ft_shared_s, start_time_mon), 32);
+  check_offset("ft_shared_s", "start_time_mon_raw", offsetof(struct ft_shared_s, start_time_mon_raw), 48);
 #ifdef CLOCK_BOOTTIME
-  check_offset("start_time_boot", offsetof(struct ft_shared_s, start_time_boot), 64);
+  check_offset("ft_shared_s", "start_time_boot", offsetof(struct ft_shared_s, start_time_boot), 64);
   check_size("ft_shared_s", sizeof(struct ft_shared_s), 80);
 #else
   check_size("ft_shared_s", sizeof(struct ft_shared_s), 64);
 #endif
+
+  /* mmap timestamp control page layout is an external writer/reader ABI. */
+  check_offset("ft_mmap_timestamp_s", "magic", offsetof(struct ft_mmap_timestamp_s, magic), 0);
+  check_offset("ft_mmap_timestamp_s", "version", offsetof(struct ft_mmap_timestamp_s, version), 8);
+  check_offset("ft_mmap_timestamp_s", "size", offsetof(struct ft_mmap_timestamp_s, size), 12);
+  check_offset("ft_mmap_timestamp_s", "sequence", offsetof(struct ft_mmap_timestamp_s, sequence), 16);
+  check_offset("ft_mmap_timestamp_s", "mode", offsetof(struct ft_mmap_timestamp_s, mode), 24);
+  check_offset("ft_mmap_timestamp_s", "spec_len", offsetof(struct ft_mmap_timestamp_s, spec_len), 28);
+  check_offset("ft_mmap_timestamp_s", "offset_sec", offsetof(struct ft_mmap_timestamp_s, offset_sec), 32);
+  check_offset("ft_mmap_timestamp_s", "offset_nsec", offsetof(struct ft_mmap_timestamp_s, offset_nsec), 40);
+  check_offset("ft_mmap_timestamp_s", "spec", offsetof(struct ft_mmap_timestamp_s, spec), 48);
+  check_size("ft_mmap_timestamp_s", sizeof(struct ft_mmap_timestamp_s), 304);
 
   if (failures > 0)
   {
