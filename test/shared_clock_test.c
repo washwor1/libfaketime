@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -409,6 +410,68 @@ static void test_invalid_layout(void)
   }
 }
 
+static int64_t monotonic_ns(void)
+{
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == -1)
+  {
+    fail("CLOCK_MONOTONIC");
+  }
+  return timespec_ns(&ts);
+}
+
+static struct timespec fake_deadline(int64_t from_now_ns)
+{
+  struct timespec ts;
+  int64_t t = realtime_ns() + from_now_ns;
+  ts.tv_sec = (time_t)(t / NSEC_PER_SEC);
+  ts.tv_nsec = (long)(t % NSEC_PER_SEC);
+  return ts;
+}
+
+/* An absolute CLOCK_REALTIME deadline 300 ms ahead of the faked clock must
+ * time out after ~300 ms of real time, whether the clock runs or is frozen. */
+static void test_timed_waits(const char *label)
+{
+  sem_t sem;
+  pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+  struct timespec deadline;
+  int64_t start, waited;
+  int rc;
+
+  if (sem_init(&sem, 0, 0) == -1)
+  {
+    fail("sem_init");
+  }
+  deadline = fake_deadline(300000000);
+  start = monotonic_ns();
+  rc = sem_timedwait(&sem, &deadline);
+  waited = monotonic_ns() - start;
+  if ((rc != -1) || (errno != ETIMEDOUT) || (waited < INT64_C(200000000)) ||
+      (waited > INT64_C(2000000000)))
+  {
+    fprintf(stderr, "FAIL: %s sem_timedwait rc=%d waited=%lld ns\n", label, rc,
+            (long long)waited);
+    exit(EXIT_FAILURE);
+  }
+  sem_destroy(&sem);
+
+  pthread_mutex_lock(&mutex);
+  deadline = fake_deadline(300000000);
+  start = monotonic_ns();
+  rc = pthread_cond_timedwait(&cond, &mutex, &deadline);
+  waited = monotonic_ns() - start;
+  pthread_mutex_unlock(&mutex);
+  if ((rc != ETIMEDOUT) || (waited < INT64_C(200000000)) ||
+      (waited > INT64_C(2000000000)))
+  {
+    fprintf(stderr, "FAIL: %s pthread_cond_timedwait rc=%d waited=%lld ns\n",
+            label, rc, (long long)waited);
+    exit(EXIT_FAILURE);
+  }
+}
+
 static void test_frozen(int64_t target)
 {
   struct timespec mono0, mono1, sleep_ts = {0, 300000000};
@@ -467,6 +530,7 @@ static void test_frozen(int64_t target)
   }
   nanosleep(&sleep_ts, NULL);
   assert_near("frozen after jump", realtime_ns(), target + NSEC_PER_SEC, 0);
+  test_timed_waits("frozen");
   /* unfreezing resumes at the real rate from the new target */
   if (set_realtime_ns(target + 2 * NSEC_PER_SEC) == -1)
   {
@@ -504,8 +568,9 @@ int main(int argc, char **argv)
   test_fork_propagation(base + (20 * NSEC_PER_SEC));
   test_exec_propagation(base + (30 * NSEC_PER_SEC));
   test_multiple_readers(base + (40 * NSEC_PER_SEC));
+  test_timed_waits("running");
   test_frozen(base + (50 * NSEC_PER_SEC));
   test_invalid_layout();
-  puts("PASS: shared clock single-process, APIs, fork, exec, readers, frozen, layout");
+  puts("PASS: shared clock single-process, APIs, fork, exec, readers, timed waits, frozen, layout");
   return EXIT_SUCCESS;
 }

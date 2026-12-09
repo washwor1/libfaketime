@@ -2546,6 +2546,31 @@ int pselect(int nfds, fd_set *readfds,
 }
 #endif
 
+/*
+ * Shared-clock mode: turn an absolute fake CLOCK_REALTIME deadline into a
+ * real one by keeping the remaining interval (deadline - fake now). The
+ * legacy conversion below measures from the FAKETIME start value, which the
+ * shared clock does not use, so a short timed wait could block for years;
+ * with a frozen clock it is the only conversion that stays correct.
+ */
+static int ft_shared_realtime_deadline(const struct timespec *fake_abs,
+                                       struct timespec *real_abs)
+{
+  struct timespec real_now, fake_now, tdiff;
+  int result;
+
+  DONT_FAKE_TIME(result = (*real_clock_gettime)(CLOCK_REALTIME, &real_now));
+  if (result == -1)
+  {
+    return -1;
+  }
+  fake_now = real_now;
+  (void)fake_clock_gettime(CLOCK_REALTIME, &fake_now);
+  timespecsub(fake_abs, &fake_now, &tdiff);
+  timespecadd(&real_now, &tdiff, real_abs);
+  return 0;
+}
+
 int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
 {
   int result;
@@ -2559,7 +2584,12 @@ int sem_timedwait(sem_t *sem, const struct timespec *abs_timeout)
 
   if (!CHECK_MISSING_REAL(sem_timedwait)) return -1;
 
-  if (!dont_fake)
+  if (!dont_fake && ft_shared_clock_enabled &&
+      (ft_shared_realtime_deadline(abs_timeout, &real_abs_timeout) == 0))
+  {
+    real_abs_timeout_pt = &real_abs_timeout;
+  }
+  else if (!dont_fake)
   {
     struct timespec tdiff, timeadj;
 
@@ -2607,7 +2637,12 @@ int sem_clockwait(sem_t *sem, clockid_t clockid, const struct timespec *abstime)
 
   if (!CHECK_MISSING_REAL(sem_clockwait)) return -1;
 
-  if (!dont_fake)
+  if (!dont_fake && ft_shared_clock_enabled && (clockid == CLOCK_REALTIME) &&
+      (ft_shared_realtime_deadline(abstime, &real_abstime) == 0))
+  {
+    real_abstime_pt = &real_abstime;
+  }
+  else if (!dont_fake)
   {
     struct timespec tdiff, timeadj;
 
