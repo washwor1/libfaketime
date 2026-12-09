@@ -1184,6 +1184,10 @@ static int ft_shared_clock_read(clockid_t clk_id, struct timespec *tp)
         errno = ENODEV;
         return -1;
       }
+      if ((flags & FT_SHARED_CLOCK_FLAG_FROZEN) != 0)
+      {
+        return ft_ns_to_timespec((__int128)fake_base_ns, tp);
+      }
       return ft_ns_to_timespec((__int128)fake_base_ns + real_now_ns -
                                    real_base_ns,
                                tp);
@@ -1205,6 +1209,11 @@ int faketime_shared_clock_available(void)
 }
 
 int faketime_set_realtime_ns(int64_t target_ns)
+{
+  return faketime_set_realtime_frozen_ns(target_ns, 0);
+}
+
+int faketime_set_realtime_frozen_ns(int64_t target_ns, int frozen)
 {
   uint64_t sequence;
   uint64_t claimed;
@@ -1253,7 +1262,9 @@ int faketime_set_realtime_ns(int64_t target_ns)
                         memory_order_relaxed);
   atomic_store_explicit(&ft_shared_clock->realtime_coarse_real_base_ns,
                         coarse_ns, memory_order_relaxed);
-  atomic_store_explicit(&ft_shared_clock->flags, FT_SHARED_CLOCK_FLAG_ACTIVE,
+  atomic_store_explicit(&ft_shared_clock->flags,
+                        FT_SHARED_CLOCK_FLAG_ACTIVE |
+                            (frozen ? FT_SHARED_CLOCK_FLAG_FROZEN : 0),
                         memory_order_relaxed);
   atomic_store_explicit(&ft_shared_clock->sequence, claimed + UINT64_C(1),
                         memory_order_release);

@@ -24,6 +24,8 @@
 
 typedef int (*available_fn)(void);
 typedef int (*set_realtime_fn)(int64_t);
+typedef int (*set_frozen_fn)(int64_t, int);
+static set_frozen_fn set_frozen_ns;
 
 static available_fn shared_available;
 static set_realtime_fn set_realtime_ns;
@@ -75,7 +77,10 @@ static void load_api(void)
                                           "faketime_shared_clock_available");
   set_realtime_ns = (set_realtime_fn)dlsym(RTLD_DEFAULT,
                                             "faketime_set_realtime_ns");
-  if ((shared_available == NULL) || (set_realtime_ns == NULL))
+  set_frozen_ns = (set_frozen_fn)dlsym(RTLD_DEFAULT,
+                                       "faketime_set_realtime_frozen_ns");
+  if ((shared_available == NULL) || (set_realtime_ns == NULL) ||
+      (set_frozen_ns == NULL))
   {
     fprintf(stderr, "FAIL: shared clock API symbols are not visible: %s\n",
             dlerror());
@@ -404,6 +409,77 @@ static void test_invalid_layout(void)
   }
 }
 
+static void test_frozen(int64_t target)
+{
+  struct timespec mono0, mono1, sleep_ts = {0, 300000000};
+  struct timeval tv;
+  pid_t pid;
+  int status;
+
+  if (set_frozen_ns(target, 1) == -1)
+  {
+    fail("faketime_set_realtime_frozen_ns");
+  }
+  if (clock_gettime(CLOCK_MONOTONIC, &mono0) == -1)
+  {
+    fail("CLOCK_MONOTONIC");
+  }
+  nanosleep(&sleep_ts, NULL);
+  if (clock_gettime(CLOCK_MONOTONIC, &mono1) == -1)
+  {
+    fail("CLOCK_MONOTONIC");
+  }
+  /* real time passed, the faked clock did not */
+  if (timespec_ns(&mono1) - timespec_ns(&mono0) < INT64_C(250000000))
+  {
+    fprintf(stderr, "FAIL: monotonic clock did not advance while frozen\n");
+    exit(EXIT_FAILURE);
+  }
+  assert_near("frozen CLOCK_REALTIME", realtime_ns(), target, 0);
+  if (gettimeofday(&tv, NULL) == -1)
+  {
+    fail("gettimeofday");
+  }
+  assert_near("frozen gettimeofday",
+              ((int64_t)tv.tv_sec * NSEC_PER_SEC) + ((int64_t)tv.tv_usec * 1000),
+              target, 0);
+  /* a child sees the same frozen value */
+  pid = fork();
+  if (pid == -1)
+  {
+    fail("fork");
+  }
+  if (pid == 0)
+  {
+    nanosleep(&sleep_ts, NULL);
+    _exit(realtime_ns() == target ? 0 : 1);
+  }
+  if ((waitpid(pid, &status, 0) == -1) || !WIFEXITED(status) ||
+      (WEXITSTATUS(status) != 0))
+  {
+    fprintf(stderr, "FAIL: child did not see the frozen clock\n");
+    exit(EXIT_FAILURE);
+  }
+  /* a jump while frozen stays frozen at the new value */
+  if (set_frozen_ns(target + NSEC_PER_SEC, 1) == -1)
+  {
+    fail("faketime_set_realtime_frozen_ns");
+  }
+  nanosleep(&sleep_ts, NULL);
+  assert_near("frozen after jump", realtime_ns(), target + NSEC_PER_SEC, 0);
+  /* unfreezing resumes at the real rate from the new target */
+  if (set_realtime_ns(target + 2 * NSEC_PER_SEC) == -1)
+  {
+    fail("faketime_set_realtime_ns");
+  }
+  nanosleep(&sleep_ts, NULL);
+  if (realtime_ns() - (target + 2 * NSEC_PER_SEC) < INT64_C(250000000))
+  {
+    fprintf(stderr, "FAIL: clock did not run after unfreezing\n");
+    exit(EXIT_FAILURE);
+  }
+}
+
 int main(int argc, char **argv)
 {
   int64_t base = INT64_C(946684800000000000);
@@ -428,7 +504,8 @@ int main(int argc, char **argv)
   test_fork_propagation(base + (20 * NSEC_PER_SEC));
   test_exec_propagation(base + (30 * NSEC_PER_SEC));
   test_multiple_readers(base + (40 * NSEC_PER_SEC));
+  test_frozen(base + (50 * NSEC_PER_SEC));
   test_invalid_layout();
-  puts("PASS: shared clock single-process, APIs, fork, exec, readers, layout");
+  puts("PASS: shared clock single-process, APIs, fork, exec, readers, frozen, layout");
   return EXIT_SUCCESS;
 }

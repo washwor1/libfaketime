@@ -25,6 +25,10 @@
 #define FT_SHARED_CLOCK_MAGIC UINT32_C(0x4654434c) /* "FTCL" */
 #define FT_SHARED_CLOCK_VERSION UINT32_C(1)
 #define FT_SHARED_CLOCK_FLAG_ACTIVE UINT32_C(1)
+/* Frozen: readers return realtime_fake_base_ns without adding elapsed real
+ * time. Only CLOCK_REALTIME(_COARSE) is affected; monotonic clocks stay real,
+ * so timers and timeouts measured on them keep working. */
+#define FT_SHARED_CLOCK_FLAG_FROZEN UINT32_C(2)
 
 /*
  * One writer publishes a new clock while arbitrarily many readers sample it.
@@ -63,6 +67,13 @@ int faketime_shared_clock_available(void);
  * active, the layout is incompatible, or the target cannot be represented.
  */
 int faketime_set_realtime_ns(int64_t target_ns);
+
+/*
+ * As faketime_set_realtime_ns, but frozen != 0 pins CLOCK_REALTIME at
+ * target_ns until the next set call; frozen == 0 lets it run from target_ns
+ * at the real rate (same as faketime_set_realtime_ns).
+ */
+int faketime_set_realtime_frozen_ns(int64_t target_ns, int frozen);
 
 #ifdef __cplusplus
 }
